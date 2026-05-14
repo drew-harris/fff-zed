@@ -4,3 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+ansi-to-tui = "8.0.1"
+anyhow = "1.0"
+blake3 = "1.8"
+crossterm = "0.29"
+dirs = "6.0"
+fff-search = { path = "lib-ref/crates/fff-core" }
+ratatui = "0.30.0"
