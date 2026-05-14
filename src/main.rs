@@ -478,10 +478,9 @@ impl App {
                 } else {
                     Style::default()
                 };
-                ListItem::new(Line::from(vec![
-                    Span::styled(prefix, indicator_style),
-                    Span::styled(item.relative_path.clone(), style),
-                ]))
+                let mut spans = vec![Span::styled(prefix, indicator_style)];
+                spans.extend(path_spans(item, &self.query, style, selected));
+                ListItem::new(Line::from(spans))
             })
             .collect();
 
@@ -556,6 +555,101 @@ fn file_style(color: FileColor, selected: bool) -> Style {
     } else {
         style
     }
+}
+
+fn path_spans<'a>(
+    item: &'a ResultItem,
+    query: &str,
+    file_style: Style,
+    selected: bool,
+) -> Vec<Span<'a>> {
+    let (dir, file) = split_relative_path(&item.relative_path);
+    let dir_style = if selected {
+        Style::default()
+            .fg(Color::Rgb(172, 170, 178))
+            .bg(Color::Rgb(54, 54, 54))
+    } else {
+        Style::default().fg(Color::Rgb(132, 130, 138))
+    };
+
+    let mut spans = highlighted_spans(file, query, file_style);
+    if !dir.is_empty() {
+        spans.push(Span::raw("  "));
+        spans.extend(highlighted_spans(dir, query, dir_style));
+    }
+    spans
+}
+
+fn split_relative_path(path: &str) -> (&str, &str) {
+    match path.rsplit_once('/') {
+        Some((dir, file)) => (dir, file),
+        None => ("", path),
+    }
+}
+
+fn highlighted_spans<'a>(text: &'a str, query: &str, base_style: Style) -> Vec<Span<'a>> {
+    let ranges = highlight_ranges(text, query);
+    if ranges.is_empty() {
+        return vec![Span::styled(text, base_style)];
+    }
+
+    let highlight_style = base_style
+        .fg(Color::White)
+        .bg(Color::Rgb(92, 72, 80))
+        .add_modifier(Modifier::BOLD);
+    let mut spans = Vec::with_capacity(ranges.len() * 2 + 1);
+    let mut cursor = 0;
+
+    for (start, end) in ranges {
+        if cursor < start {
+            spans.push(Span::styled(&text[cursor..start], base_style));
+        }
+        spans.push(Span::styled(&text[start..end], highlight_style));
+        cursor = end;
+    }
+
+    if cursor < text.len() {
+        spans.push(Span::styled(&text[cursor..], base_style));
+    }
+
+    spans
+}
+
+fn highlight_ranges(text: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let lower_text = text.to_lowercase();
+    let mut ranges = Vec::new();
+    for needle in query.split_whitespace().map(str::to_lowercase) {
+        if needle.is_empty() || needle.contains(':') || needle.contains('*') {
+            continue;
+        }
+
+        let mut offset = 0;
+        while let Some(found) = lower_text[offset..].find(&needle) {
+            let start = offset + found;
+            let end = start + needle.len();
+            if text.is_char_boundary(start) && text.is_char_boundary(end) {
+                ranges.push((start, end));
+            }
+            offset = end;
+        }
+    }
+
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some((_, last_end)) = merged.last_mut()
+            && start <= *last_end
+        {
+            *last_end = (*last_end).max(end);
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged
 }
 
 fn setup_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
