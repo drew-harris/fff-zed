@@ -17,8 +17,8 @@ use crossterm::{
 };
 use fff_search::{
     FFFMode, FilePicker, FilePickerOptions, FileSearchConfig, FrecencyTracker, FuzzySearchOptions,
-    Location, PaginationArgs, QueryParser, QueryTracker, SharedFilePicker, SharedFrecency,
-    SharedQueryTracker,
+    GrepConfig, GrepMode, GrepSearchOptions, Location, PaginationArgs, QueryParser, QueryTracker,
+    SharedFilePicker, SharedFrecency, SharedQueryTracker,
 };
 use ratatui::{
     Frame, Terminal,
@@ -31,6 +31,7 @@ use ratatui::{
 
 const PAGE_SIZE: usize = 200;
 const PREVIEW_LINES: usize = 500;
+const SIDE_PREVIEW_MIN_WIDTH: u16 = 120;
 
 fn main() -> Result<()> {
     let mut app = App::new()?;
@@ -56,6 +57,8 @@ struct App {
     frecency: SharedFrecency,
     query_tracker: SharedQueryTracker,
     parser: QueryParser<FileSearchConfig>,
+    grep_parser: QueryParser<GrepConfig>,
+    mode: SearchMode,
     query: String,
     results: Vec<ResultItem>,
     lineup_cache_path: PathBuf,
@@ -79,6 +82,15 @@ struct ResultItem {
     absolute_path: PathBuf,
     color: FileColor,
     location: Option<Location>,
+    line_number: Option<u64>,
+    line_content: Option<String>,
+    line_match_ranges: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchMode {
+    Files,
+    Grep,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -163,6 +175,8 @@ impl App {
             frecency,
             query_tracker,
             parser: QueryParser::default(),
+            grep_parser: QueryParser::new(GrepConfig),
+            mode: SearchMode::Files,
             query: String::new(),
             results: cached_lineup,
             lineup_cache_path: cache_paths.lineup,
@@ -219,6 +233,16 @@ impl App {
         match (key.code, key.modifiers) {
             (KeyCode::Esc, _) | (KeyCode::Char('c'), KeyModifiers::CONTROL) => KeyAction::Quit,
             (KeyCode::Enter, _) => KeyAction::Open,
+            (KeyCode::Char('g'), KeyModifiers::CONTROL) => {
+                self.mode = match self.mode {
+                    SearchMode::Files => SearchMode::Grep,
+                    SearchMode::Grep => SearchMode::Files,
+                };
+                self.selected = 0;
+                self.search();
+                self.request_preview();
+                KeyAction::Continue
+            }
             (KeyCode::Up, _)
             | (KeyCode::Char('k'), KeyModifiers::CONTROL)
             | (KeyCode::Char('p'), KeyModifiers::CONTROL) => {
@@ -259,6 +283,13 @@ impl App {
     }
 
     fn search(&mut self) {
+        match self.mode {
+            SearchMode::Files => self.search_files(),
+            SearchMode::Grep => self.search_grep(),
+        }
+    }
+
+    fn search_files(&mut self) {
         let Ok(picker_guard) = self.picker.read() else {
             return;
         };
@@ -307,6 +338,9 @@ impl App {
                     absolute_path: item.absolute_path(picker, picker.base_path()),
                     relative_path,
                     location,
+                    line_number: None,
+                    line_content: None,
+                    line_match_ranges: Vec::new(),
                 }
             })
             .collect();
@@ -318,6 +352,77 @@ impl App {
 
         if self.query.is_empty() && !self.scan.is_scanning {
             let _ = save_lineup_cache(&self.root, &self.lineup_cache_path, &self.results);
+        }
+    }
+
+    fn search_grep(&mut self) {
+        let Ok(picker_guard) = self.picker.read() else {
+            return;
+        };
+        let Some(picker) = picker_guard.as_ref() else {
+            return;
+        };
+
+        let progress = picker.get_scan_progress();
+        self.scan.scanned_files = progress.scanned_files_count;
+        self.scan.is_scanning = progress.is_scanning;
+        self.showing_cached_lineup = false;
+
+        if self.query.trim().is_empty() {
+            self.results.clear();
+            self.total_matched = 0;
+            self.total_files = picker.live_file_count();
+            self.selected = 0;
+            return;
+        }
+
+        let parsed = self.grep_parser.parse(&self.query);
+        let results = picker.grep(
+            &parsed,
+            &GrepSearchOptions {
+                max_file_size: 10 * 1024 * 1024,
+                max_matches_per_file: 20,
+                smart_case: true,
+                file_offset: 0,
+                page_limit: PAGE_SIZE,
+                mode: GrepMode::PlainText,
+                time_budget_ms: 50,
+                before_context: 0,
+                after_context: 0,
+                classify_definitions: false,
+                trim_whitespace: false,
+                abort_signal: None,
+            },
+        );
+
+        self.total_matched = results.matches.len();
+        self.total_files = results.total_files;
+        self.results = results
+            .matches
+            .iter()
+            .filter_map(|matched| {
+                let file = *results.files.get(matched.file_index)?;
+                let relative_path = file.relative_path(picker);
+                let col = i32::try_from(matched.col.saturating_add(1)).unwrap_or(i32::MAX);
+                let line = i32::try_from(matched.line_number).unwrap_or(i32::MAX);
+                Some(ResultItem {
+                    color: self.color_for_path(&relative_path),
+                    absolute_path: file.absolute_path(picker, picker.base_path()),
+                    relative_path,
+                    location: Some(Location::Position { line, col }),
+                    line_number: Some(matched.line_number),
+                    line_content: Some(matched.line_content.clone()),
+                    line_match_ranges: matched
+                        .match_byte_offsets
+                        .iter()
+                        .map(|range| (range.0 as usize, range.1 as usize))
+                        .collect(),
+                })
+            })
+            .collect();
+
+        if self.selected >= self.results.len() {
+            self.selected = self.results.len().saturating_sub(1);
         }
     }
 
@@ -430,6 +535,14 @@ impl App {
 
     fn render(&self, frame: &mut Frame) {
         let area = frame.area();
+        if area.width < SIDE_PREVIEW_MIN_WIDTH {
+            self.render_stacked(frame, area);
+        } else {
+            self.render_side_by_side(frame, area);
+        }
+    }
+
+    fn render_side_by_side(&self, frame: &mut Frame, area: Rect) {
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
@@ -447,6 +560,23 @@ impl App {
         self.render_results(frame, left[1]);
         self.render_status(frame, left[2]);
         self.render_preview(frame, body[1]);
+    }
+
+    fn render_stacked(&self, frame: &mut Frame, area: Rect) {
+        let vertical = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(1),
+                Constraint::Percentage(46),
+                Constraint::Length(1),
+                Constraint::Min(8),
+            ])
+            .split(area);
+
+        self.render_query(frame, vertical[0]);
+        self.render_results(frame, vertical[1]);
+        self.render_status(frame, vertical[2]);
+        self.render_preview(frame, vertical[3]);
     }
 
     fn render_query(&self, frame: &mut Frame, area: Rect) {
@@ -479,7 +609,12 @@ impl App {
                     Style::default()
                 };
                 let mut spans = vec![Span::styled(prefix, indicator_style)];
-                spans.extend(path_spans(item, &self.query, style, selected));
+                match self.mode {
+                    SearchMode::Files => {
+                        spans.extend(path_spans(item, &self.query, style, selected))
+                    }
+                    SearchMode::Grep => spans.extend(grep_spans(item, style, selected)),
+                }
                 ListItem::new(Line::from(spans))
             })
             .collect();
@@ -520,8 +655,13 @@ impl App {
         } else {
             format!("{} files", self.total_files)
         };
+        let mode = match self.mode {
+            SearchMode::Files => "files",
+            SearchMode::Grep => "grep",
+        };
         let status = format!(
-            "{} | {} shown | {} matched | Enter: zed --add | Esc/Ctrl-c: quit",
+            "{} | {} | {} shown | {} matched | Ctrl-g: toggle grep | Enter: zed --add | Esc/Ctrl-c: quit",
+            mode,
             scan,
             self.results.len(),
             self.total_matched
@@ -578,6 +718,89 @@ fn path_spans<'a>(
         spans.extend(highlighted_spans(dir, query, dir_style));
     }
     spans
+}
+
+fn grep_spans<'a>(item: &'a ResultItem, file_style: Style, selected: bool) -> Vec<Span<'a>> {
+    let (dir, file) = split_relative_path(&item.relative_path);
+    let row_bg = selected.then_some(Color::Rgb(54, 54, 54));
+    let dir_style = style_with_optional_bg(
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::ITALIC),
+        row_bg,
+    );
+    let meta_style = style_with_optional_bg(Style::default().fg(Color::DarkGray), row_bg);
+    let content_style =
+        style_with_optional_bg(Style::default().fg(Color::Rgb(190, 190, 190)), row_bg);
+
+    let mut spans = Vec::new();
+    spans.push(Span::styled(file, file_style));
+    if !dir.is_empty() {
+        spans.push(Span::raw("  "));
+        spans.push(Span::styled(dir, dir_style));
+    }
+    if let Some(line_number) = item.line_number {
+        spans.push(Span::styled(format!("  {line_number}: "), meta_style));
+    } else {
+        spans.push(Span::raw("  "));
+    }
+
+    if let Some(line) = item.line_content.as_deref() {
+        spans.extend(byte_highlighted_spans(
+            line,
+            &item.line_match_ranges,
+            content_style,
+            row_bg,
+        ));
+    }
+    spans
+}
+
+fn byte_highlighted_spans<'a>(
+    text: &'a str,
+    ranges: &[(usize, usize)],
+    base_style: Style,
+    row_bg: Option<Color>,
+) -> Vec<Span<'a>> {
+    if ranges.is_empty() {
+        return vec![Span::styled(text, base_style)];
+    }
+
+    let highlight_style = style_with_optional_bg(
+        Style::default()
+            .fg(Color::White)
+            .bg(Color::Rgb(92, 72, 80))
+            .add_modifier(Modifier::BOLD),
+        row_bg.or(Some(Color::Rgb(92, 72, 80))),
+    );
+    let mut spans = Vec::with_capacity(ranges.len() * 2 + 1);
+    let mut cursor = 0;
+
+    for &(start, end) in ranges {
+        if start >= end || start >= text.len() || end > text.len() {
+            continue;
+        }
+        if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        if cursor < start {
+            spans.push(Span::styled(&text[cursor..start], base_style));
+        }
+        spans.push(Span::styled(&text[start..end], highlight_style));
+        cursor = end;
+    }
+
+    if cursor < text.len() {
+        spans.push(Span::styled(&text[cursor..], base_style));
+    }
+    spans
+}
+
+fn style_with_optional_bg(style: Style, bg: Option<Color>) -> Style {
+    match bg {
+        Some(bg) => style.bg(bg),
+        None => style,
+    }
 }
 
 fn split_relative_path(path: &str) -> (&str, &str) {
@@ -706,6 +929,9 @@ fn load_lineup_cache(root: &Path, path: &Path) -> Result<Vec<ResultItem>> {
             absolute_path: root.join(line),
             color: FileColor::Normal,
             location: None,
+            line_number: None,
+            line_content: None,
+            line_match_ranges: Vec::new(),
         })
         .collect();
 
